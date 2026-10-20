@@ -1,0 +1,17 @@
+# 가상환경 및 캐시
+venv/
+__pycache__/
+*.pyc
+*.cache
+labels.cache
+
+# 실행/학습 부산물 및 동영상 출력
+output/
+runs/segment/predict/
+test_video/output_*.mp4
+output_*.mp4
+last.pt
+
+# OS 임시 파일
+.DS_Store
+Thumbs.db

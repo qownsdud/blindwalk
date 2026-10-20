@@ -1,0 +1,6 @@
+path: C:/Users/PC/Desktop/Work/Project/20261016_tactile_poc/datasets/tactile_unified_yolo
+train: train/images
+val: valid/images
+nc: 1
+names:
+  0: tactile_block
