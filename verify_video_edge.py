@@ -30,7 +30,7 @@ def _precision_kwargs(use_fp16):
 
 
 CONFIG = {
-    "SOURCE": "test_video/test_walking_30fps_5.mp4",
+    "SOURCE": "test_video/test_walking_30fps_8.mp4",
     "CAM_WIDTH": None,
     "CAM_HEIGHT": None,
     "CAM_FPS": None,
