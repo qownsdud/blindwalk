@@ -101,7 +101,7 @@ def run_and_save(video_path: str, output_path: str = "output_verified.mp4"):
 
 if __name__ == "__main__":
     # 처리할 입력 동영상 경로와 저장할 파일명 설정
-    INPUT_VIDEO = "test_video/test_walking_30fps_11.mp4"
-    OUTPUT_VIDEO = "output/result.mp4"
+    INPUT_VIDEO = "test_video/test_walking_30fps_7.mp4"
+    OUTPUT_VIDEO = "output/20261022_result-4.mp4"
 
     run_and_save(INPUT_VIDEO, OUTPUT_VIDEO)

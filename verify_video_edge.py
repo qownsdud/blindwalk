@@ -1,7 +1,12 @@
 # verify_video_edge.py
 
 # 4Hz 감지 / STOP 우선 / CONTINUE 안전 확인 후 해제
-# 점자블록 중심점(관절) + 인접 블록 연결선(뼈대) 시각화
+# + MiDaS_small(ONNX) 깊이 추정으로 장애물 근접도 복합 판정
+# + 지면 투영 거리 1m 이내 장애물은 즉시 STOP
+# + 점자블록은 화면 중앙 가로 영역에서만 인식
+# + 점자블록 클래스는 장애물에서 제외 (길이므로)
+# + 사람은 원본 COCO YOLO(person 전용)로 따로 검출해 합친다
+# + STOP 거리 밖 ~ CAUTION 거리 이내 위험물은 CAUTION 안내
 
 import os
 import threading
@@ -17,6 +22,7 @@ import ultralytics
 from ultralytics import YOLO
 
 from tactile_geometry import TactileBEVChainAnalyzer
+from depth_estimator import DepthEstimator
 
 
 def _precision_kwargs(use_fp16):
@@ -30,7 +36,7 @@ def _precision_kwargs(use_fp16):
 
 
 CONFIG = {
-    "SOURCE": "test_video/test_walking_30fps_8.mp4",
+    "SOURCE": "test_video/test_walking_30fps_7.mp4",
     "CAM_WIDTH": None,
     "CAM_HEIGHT": None,
     "CAM_FPS": None,
@@ -39,21 +45,48 @@ CONFIG = {
     "WARMUP": False,
     "MAX_LAG_SEC": 0.30,
 
+    # 단일 올인원 18-클래스 세그멘테이션 모델
+    "MODEL_WEIGHT_PATH":
+        r"runs/detect/runs/detect/youngkwang/best.pt",
     "TACTILE_WEIGHT_PATH":
-        r"runs/segment/runs/segment/tactile_unified_v1/weights/best.pt",
-    "OBSTACLE_WEIGHT_PATH": "yolo11n.pt",
+        r"runs/detect/runs/detect/youngkwang/best.pt",
+    "OBSTACLE_WEIGHT_PATH":
+        r"runs/detect/runs/detect/youngkwang/best.pt",
+
+    # 사람 전용 모델: 원본 COCO 가중치 (가중치를 건드리지 않은 것).
+    # None 이면 비활성화되고, 커스텀 모델의 person 검출을 그대로 쓴다.
+    "PERSON_WEIGHT_PATH": None,
+    "PERSON_IMGSZ": (544, 960),   # 32의 배수. 클수록 먼 사람에 유리하지만 느려진다
+    "PERSON_CONF": 0.30,
+
     "TACTILE_IMGSZ": (384, 640),
-    "OBSTACLE_IMGSZ": (320, 640),
-    "TACTILE_CONF": 0.25,
+    "OBSTACLE_IMGSZ": (384, 640),
+    "TACTILE_CONF": 0.35,
     "NEIGHBOR_CONF_RELAX": 0.5,
     "DEBUG_RAW_CONF": 0.05,
-    "TACTILE_IOU": 0.80,
+    "TACTILE_IOU": 0.25, # 0.25
     "MASK_SMALL_THRESH": 0.30,
-    "OBSTACLE_CONF": 0.50,
+    "OBSTACLE_CONF": 0.35,                          # 기본 임계값 0.50
+    "OBSTACLE_CONF_BY_CLASS": {"person": 0.25},     # 사람 전용 모델이 없을 때만 사용
     "OBSTACLE_EVERY_N": 1,
     "OBSTACLE_CLASSES": None,
     "OBSTACLE_REPORT_ALL": True,
     "SPEAK_ANNOUNCEMENTS": True,
+
+    # 길이므로 장애물/위험물에서 제외할 클래스
+    "NON_HAZARD_CLASSES": ("tactile_line", "tactile_dot"),
+
+    # 장애물 근접 정지: 지면 투영 거리가 이 값(m) 이하면 위치와 상관없이 STOP.
+    # None 또는 0이면 비활성.
+    "OBSTACLE_STOP_DIST_M": 1.0,
+    # bbox 하단이 장애물 검출 영역의 아래 경계에 잘린 경우(발이 경계 아래),
+    # 실제 거리는 계산값보다 가깝다. 그만큼 여유를 더해 판정한다.
+    "OBSTACLE_CLIP_MARGIN_M": 0.30,
+
+    # CAUTION: STOP 거리 밖 ~ 이 거리 이내의 위험물
+    "OBSTACLE_CAUTION_DIST_M": 3.0,
+    "PERSON_CAUTION_DIST_M": 4.0,
+    "PERSON_CORRIDOR": (0.10, 0.90),  # 사람은 블록 밖이라도 넓은 복도 안이면 위험 후보
 
     # STOP 해제 조건: 프레임 수와 경과 시간 모두 충족
     "RELEASE_CLEAR_FRAMES": 3,
@@ -62,17 +95,18 @@ CONFIG = {
     # 4Hz
     "DETECT_PER_SEC": 4.0,
 
-    "TACTILE_ROI_TOP": 0.50,
+    "TACTILE_ROI_TOP": 0.60,     # 점자블록을 인식할 화면 상단 세로 비율
+    "TACTILE_CENTER_FRAC": 0.40, # 점자블록을 인식할 화면 중앙 가로 비율
     "OBSTACLE_ROI_BOTTOM": 0.85,
     "HSV_H_MIN": 12,
     "HSV_H_MAX": 42,
-    "HSV_S_MIN": 22,
+    "HSV_S_MIN": 50,
     "HSV_V_MIN": 40,
-    "YELLOW_AREA_RATIO": 0.20,
+    "YELLOW_AREA_RATIO": 0.35,
     "MAX_INST_AREA_RATIO": 0.40,
 
     "MIN_CONTOUR_AREA": 400,
-    "TURN_ANGLE_THRESHOLD": 20.0,
+    "TURN_ANGLE_THRESHOLD": 40.0,
     "BRANCH_WIDTH_RATIO": 1.55,
     "BRANCH_MIN_EXCESS_PX": 4,
     "IRR_CONFIRM_MIN": 2,
@@ -104,15 +138,19 @@ CONFIG = {
     "CAM_PITCH_DEG": 35.0,
     "CAM_FOV_H_DEG": 65.0,
 
-    # 점자블록 정사각형 분할 + 스켈레톤 시각화
-    "DRAW_JOINTS": False,
-    "DRAW_BLOCK_CELLS": False,    # 칸 외곽선 표시 (기본: 점과 선만)
-    "JOINT_LINK_MODE": "tree",    # "tree": 가지 포함 / "chain": 한 줄 연결
-    "JOINT_USE_BEV": True,        # True: 탑뷰(BEV)에서 정사각형 분할
-    "BEV_PPM": 100,               # BEV 해상도 (픽셀/미터)
-    "BLOCK_SIZE_M": None,         # None=자동 추정, 예: 0.30 (30cm 블록)
-    "JOINT_LINK_FACTOR": 1.6,     # 블록 한 변 길이 × 이 값 이하만 연결
-    "DRAW_CHAIN_NODES": True,    # 직진 판정용 BEV 체인 노드도 표시
+    # tactile_geometry 쪽에서 쓸 수 있어 유지
+    "BEV_PPM": 100,
+    "BLOCK_SIZE_M": None,
+    "DRAW_CHAIN_NODES": True,    # 직진 판정용 BEV 체인 노드 표시
+
+    # Depth (MiDaS_small ONNX)
+    "DEPTH_ENABLED": True,
+    "DEPTH_WEIGHT_PATH": "depth.onnx",
+    "DEPTH_INPUT_SIZE": 256,
+    "DEPTH_NEAR_THRESH": 0.65,      # 근접도(0~1) 이상이면 "가까움"
+    "DEPTH_CRITICAL_THRESH": 0.85,  # 블록 밖이어도 정면 복도에서 이 이상이면 위험
+    "DEPTH_STOP_DIST_M": 2.0,       # 블록 위 장애물: 바닥 투영 거리가 이 이하면 "가까움"
+    "DEPTH_CORRIDOR": (0.25, 0.75), # 정면 복도 (프레임 가로 비율)
 }
 
 
@@ -123,13 +161,9 @@ class SpeechAnnouncer:
         self.enabled = bool(enabled)
         self.jobs = queue.Queue()
         self.engine = None
-        self.thread = None
 
         if self.enabled:
-            self.thread = threading.Thread(
-                target=self._worker, daemon=True
-            )
-            self.thread.start()
+            threading.Thread(target=self._worker, daemon=True).start()
 
     def _worker(self):
         try:
@@ -142,8 +176,6 @@ class SpeechAnnouncer:
 
         while True:
             msg = self.jobs.get()
-            if msg is None:
-                break
             try:
                 self.engine.say(msg)
                 self.engine.runAndWait()
@@ -156,40 +188,30 @@ class SpeechAnnouncer:
 
 
 class SafetyStateManager:
+    # 숫자가 작을수록 우선. 충돌 직전(근접 장애물)이 가장 높다.
     PRIORITY = {
+        "OBSTACLE_NEAR": -1,
         "PERCEPTION_UNCERTAIN": 0,
         "OBSTACLE_HAZARD": 10,
         "PATH_END": 20,
-        "TRAFFIC_CONTROL_UNKNOWN": 20,
         "NON_STRAIGHT": 25,
         "TURN_DECISION": 30,
-        "SERVICE_INTERACTION": 40,
         "BULGE_UNCERTAIN": 50,
     }
 
     def __init__(self, clear_frames=3, clear_timeout_sec=2.0):
         self.clear_frames = max(1, int(clear_frames))
         self.clear_timeout_sec = max(0.0, float(clear_timeout_sec))
-        self.reset()
-
-    def reset(self):
         self.state = "CONTINUE"
         self.reason = "CLEAR_PATH"
         self.clear_count = 0
         self.clear_since = None
-        self.manual_resume_requested = False
         self.episode = 0
-
-    def request_manual_resume(self):
-        self.manual_resume_requested = True
 
     def update(self, events, clear_path):
         now = time.monotonic()
-        old_state, old_reason = self.state, self.reason
 
-        stop_events = [
-            e for e in events if e.get("requires_stop", False)
-        ]
+        stop_events = [e for e in events if e["requires_stop"]]
         chosen = (
             min(
                 stop_events,
@@ -229,26 +251,17 @@ class SafetyStateManager:
                 self.clear_count = 0
                 self.clear_since = None
 
-        # 수동 재개는 위험을 무시하지 않는다.
-        # 위험 이벤트가 없고 안전 경로가 확인된 경우에만
-        # 해제 조건을 만족하도록 카운트를 유지한다.
-        self.manual_resume_requested = False
+        # 출력 동작: STOP 래치 > CAUTION > CONTINUE
+        if self.state == "STOP_LATCHED":
+            action, out_reason = "STOP", self.reason
+        elif any(e["caution"] for e in events):
+            action, out_reason = "CAUTION", "OBSTACLE_CAUTION"
+        else:
+            action, out_reason = "CONTINUE", self.reason
 
         return {
-            "action": (
-                "STOP" if self.state == "STOP_LATCHED"
-                else "CONTINUE"
-            ),
-            "state": self.state,
-            "reason": self.reason,
-            "priority": self.PRIORITY.get(self.reason, 999),
-            "source_event_ids": [
-                e.get("event_id") for e in stop_events
-            ],
-            "active_events": [e.get("reason") for e in stop_events],
-            "changed": (
-                self.state != old_state or self.reason != old_reason
-            ),
+            "action": action,
+            "reason": out_reason,
             "episode": self.episode,
         }
 
@@ -259,11 +272,26 @@ class TactilePipeline:
         cuda = torch.cuda.is_available()
         self.device = 0 if cuda else "cpu"
 
-        self.tactile = YOLO(
-            cfg["TACTILE_WEIGHT_PATH"], task="segment"
-        )
-        self.obstacle = YOLO(
-            cfg["OBSTACLE_WEIGHT_PATH"], task="detect"
+        # 단일 올인원 세그멘테이션 모델 1회 로드 (메모리 6MB 단일 상주, 연산 절감)
+        weight_path = cfg.get("MODEL_WEIGHT_PATH") or cfg["TACTILE_WEIGHT_PATH"]
+        self.model = YOLO(weight_path, task="segment")
+        self.tactile = self.model
+        self.obstacle = self.model
+
+        # 사람 전용 모델 (원본 COCO). 로드 실패 시 커스텀 모델의 person을 쓴다.
+        self.person = None
+        if cfg.get("PERSON_WEIGHT_PATH"):
+            try:
+                self.person = YOLO(cfg["PERSON_WEIGHT_PATH"])
+                print(f"[PERSON] 사람 전용 모델 로드: {cfg['PERSON_WEIGHT_PATH']}")
+            except Exception as exc:
+                print(f"[PERSON] 로드 실패, 커스텀 모델의 person 사용: {exc}")
+                self.person = None
+
+        # 모델에는 가장 낮은 임계값을 주고, 클래스별 필터는 후처리에서 한다.
+        self.obs_conf_min = min(
+            [cfg["OBSTACLE_CONF"],
+             *cfg.get("OBSTACLE_CONF_BY_CLASS", {}).values()]
         )
 
         self.prec_t = _precision_kwargs(
@@ -272,8 +300,24 @@ class TactilePipeline:
         self.prec_o = _precision_kwargs(
             cuda and str(cfg["OBSTACLE_WEIGHT_PATH"]).endswith(".pt")
         )
+        self.prec_p = _precision_kwargs(
+            cuda and str(cfg.get("PERSON_WEIGHT_PATH") or "").endswith(".pt")
+        )
 
         self.geo_analyzer = TactileBEVChainAnalyzer(cfg)
+
+        self.depth = None
+        if cfg.get("DEPTH_ENABLED"):
+            try:
+                self.depth = DepthEstimator(
+                    cfg["DEPTH_WEIGHT_PATH"],
+                    cfg["DEPTH_INPUT_SIZE"],
+                    use_gpu=cuda,
+                )
+                print(f"[DEPTH] providers={self.depth.providers}")
+            except Exception as exc:
+                print(f"[DEPTH] 로드 실패, 2D 마스크 판정으로 대체: {exc}")
+                self.depth = None
 
         self.lower_yellow = np.array(
             [cfg["HSV_H_MIN"], cfg["HSV_S_MIN"], cfg["HSV_V_MIN"]],
@@ -331,18 +375,6 @@ class TactilePipeline:
         if cfg["WARMUP"]:
             self._warmup()
 
-    def reset(self):
-        self.prev_small = None
-        self.detect_count = 0
-        self.last_obstacles = []
-        self.irr_hist.clear()
-        self.safety.reset()
-        self.last_announcement_key = None
-        self.times = {
-            "tactile": 0.0, "obstacle": 0.0,
-            "post": 0.0, "n": 0,
-        }
-
     def _warmup(self):
         c = self.cfg
         dummy = np.zeros(
@@ -357,6 +389,17 @@ class TactilePipeline:
             dummy, imgsz=list(c["OBSTACLE_IMGSZ"]),
             verbose=False, device=self.device, **self.prec_o,
         )
+        if self.person is not None:
+            self.person.predict(
+                dummy, imgsz=list(c["PERSON_IMGSZ"]),
+                classes=[0], verbose=False,
+                device=self.device, **self.prec_p,
+            )
+        if self.depth is not None:
+            try:
+                self.depth.predict(dummy)
+            except Exception as exc:
+                print(f"[DEPTH] 워밍업 실패: {exc}")
 
     @staticmethod
     def _instances_small(res, orig_hw, small_hw, thresh=0.5):
@@ -558,226 +601,6 @@ class TactilePipeline:
         t = an.cam_height / y_w
         return u * t, z_w * t
 
-    def _bev_setup(self, sw, sh, w, h, roi_y):
-        """작은 ROI 이미지 -> BEV 이미지 호모그래피. (H, (bw, bh), ppm)."""
-        c = self.cfg
-        fallback = (np.eye(3), (sw, sh), None)
-
-        if not c["JOINT_USE_BEV"]:
-            return fallback
-
-        corners = np.array(
-            [[0, 0], [sw, 0], [sw, sh], [0, sh]], np.float64
-        )
-        g = self._ground_xz(corners[:, 0], corners[:, 1], w, h, roi_y)
-        if g is None:
-            return fallback
-
-        X, Z = g
-        ppm = float(c["BEV_PPM"])
-        pad = 0.05
-        xmin, xmax = X.min() - pad, X.max() + pad
-        zmin, zmax = Z.min() - pad, Z.max() + pad
-        bw = int(np.ceil((xmax - xmin) * ppm))
-        bh = int(np.ceil((zmax - zmin) * ppm))
-
-        if not (8 <= bw <= 2000 and 8 <= bh <= 2000):
-            return fallback
-
-        dst = np.stack(
-            [(X - xmin) * ppm, (zmax - Z) * ppm], axis=1
-        ).astype(np.float32)
-        hm = cv2.getPerspectiveTransform(
-            corners.astype(np.float32), dst
-        )
-        return hm, (bw, bh), ppm
-
-    @staticmethod
-    def _pack_squares(bev, r_cfg_px=None, max_cells=80):
-        """
-        마스크 안에 한 변 2r 정사각형 칸의 중심을 가까운 쪽부터 채운다.
-        거리변환으로 반지름 r 이상 들어가는 중심선 위 점만 후보로 삼고,
-        하나를 고를 때마다 반지름 2r 원을 지워 다음 칸이 한 변만큼 떨어지게 한다.
-        """
-        dt = cv2.distanceTransform(bev, cv2.DIST_L2, 5)
-        if dt.max() < 2.0:
-            return [], 0.0
-
-        if r_cfg_px:
-            r = float(r_cfg_px)
-        else:
-            r = float(np.percentile(dt[dt > 0], 90)) / 0.9
-        r = max(2.0, min(r, float(dt.max())))
-
-        cand_all = dt >= 0.85 * r
-        alive = cand_all.astype(np.uint8)
-        bh, bw = alive.shape
-        rho = max(1, int(round(2.0 * r)) - 1)
-        centers = []
-
-        for _ in range(max_cells):
-            ys, xs = np.nonzero(alive)
-            if ys.size == 0:
-                break
-
-            y = int(ys.max())          # 화면 아래(가까운 쪽)부터
-            xs_row = xs[ys == y]
-            runs = np.split(
-                xs_row, np.flatnonzero(np.diff(xs_row) > 1) + 1
-            )
-            run = max(runs, key=len)
-            xi = int(round((run[0] + run[-1]) / 2.0))
-
-            # 줄 폭의 한가운데로 가로 위치 보정
-            lo = xi
-            while lo > 0 and cand_all[y, lo - 1]:
-                lo -= 1
-            hi = xi
-            while hi < bw - 1 and cand_all[y, hi + 1]:
-                hi += 1
-            x = (lo + hi) / 2.0
-
-            centers.append((x, float(y)))
-            cv2.circle(alive, (int(round(x)), y), rho, 0, -1)
-
-        return centers, r
-
-    @staticmethod
-    def _link_joints(pts, max_d):
-        """최소신장트리로 인접 칸을 연결. max_d 보다 먼 간선은 제외."""
-        n = len(pts)
-        if n < 2:
-            return []
-
-        pts = np.asarray(pts, np.float64)
-        dist = np.linalg.norm(pts[:, None] - pts[None], axis=2)
-
-        in_tree = np.zeros(n, bool)
-        in_tree[0] = True
-        best = dist[0].copy()
-        parent = np.zeros(n, int)
-        edges = []
-
-        for _ in range(n - 1):
-            cand = np.where(in_tree, np.inf, best)
-            j = int(np.argmin(cand))
-            if not np.isfinite(cand[j]):
-                break
-            if best[j] <= max_d:
-                edges.append((int(parent[j]), j))
-            in_tree[j] = True
-            upd = (dist[j] < best) & ~in_tree
-            best = np.where(upd, dist[j], best)
-            parent = np.where(upd, j, parent)
-
-        return edges
-
-    @staticmethod
-    def _chain_joints(pts, max_d):
-        """가장 가까운 점에서 시작해 가장 가까운 점으로 한 줄로 잇는다."""
-        n = len(pts)
-        if n < 2:
-            return []
-
-        pts = np.asarray(pts, np.float64)
-        visited = np.zeros(n, bool)
-        cur = int(np.argmax(pts[:, 1]))
-        visited[cur] = True
-        edges = []
-
-        while True:
-            d = np.linalg.norm(pts - pts[cur], axis=1)
-            d[visited] = np.inf
-            j = int(np.argmin(d))
-            if not np.isfinite(d[j]) or d[j] > max_d:
-                break
-            edges.append((cur, j))
-            visited[j] = True
-            cur = j
-
-        return edges
-
-    def _split_blocks(self, stable, w, h, roi_y):
-        """
-        점자블록 마스크를 정사각형 칸으로 분할한다.
-        반환: joints(중심/모서리, 원본 좌표), bones(칸 사이 연결 인덱스).
-        """
-        c = self.cfg
-        scale = c["FILTER_DOWNSCALE"]
-        sh, sw = stable.shape
-
-        hm, (bw, bh), ppm = self._bev_setup(sw, sh, w, h, roi_y)
-
-        if ppm is None:
-            bev = stable.copy()
-        else:
-            bev = cv2.warpPerspective(
-                stable, hm, (bw, bh), flags=cv2.INTER_LINEAR
-            )
-        bev = (bev > 127).astype(np.uint8) * 255
-
-        r_cfg = None
-        if c["BLOCK_SIZE_M"] and ppm is not None:
-            r_cfg = 0.5 * float(c["BLOCK_SIZE_M"]) * ppm
-
-        centers, r = self._pack_squares(bev, r_cfg)
-        if not centers:
-            return [], []
-
-        pts = np.array(centers, np.float64)
-        n = len(pts)
-        max_d = c["JOINT_LINK_FACTOR"] * 2.0 * r
-        if c["JOINT_LINK_MODE"] == "chain":
-            edges = self._chain_joints(pts, max_d)
-        else:
-            edges = self._link_joints(pts, max_d)
-
-        # 칸 방향: 이웃 연결선 각도를 90도 주기로 평균
-        nbr = [[] for _ in range(n)]
-        for a, b in edges:
-            nbr[a].append(b)
-            nbr[b].append(a)
-
-        theta = np.zeros(n)
-        for i in range(n):
-            if nbr[i]:
-                ang = np.array([
-                    np.arctan2(
-                        pts[j, 1] - pts[i, 1], pts[j, 0] - pts[i, 0]
-                    )
-                    for j in nbr[i]
-                ])
-                theta[i] = np.angle(np.exp(4j * ang).mean()) / 4.0
-
-        local = np.array(
-            [[-r, -r], [r, -r], [r, r], [-r, r]], np.float64
-        )
-        allp = []
-        for i in range(n):
-            cs, sn = np.cos(theta[i]), np.sin(theta[i])
-            rot = np.array([[cs, -sn], [sn, cs]])
-            allp.append(pts[i])
-            allp.extend(pts[i] + local @ rot.T)
-
-        allp = np.asarray(allp, np.float32).reshape(-1, 1, 2)
-        if ppm is not None:
-            allp = cv2.perspectiveTransform(allp, np.linalg.inv(hm))
-
-        back = allp.reshape(n, 5, 2).astype(np.float64) / scale
-        back[:, :, 1] += roi_y
-
-        joints = []
-        for i in range(n):
-            quad = back[i, 1:].astype(np.float32)
-            area = abs(cv2.contourArea(quad))
-            joints.append({
-                "pt": (float(back[i, 0, 0]), float(back[i, 0, 1])),
-                "corners": quad,
-                "size": float(np.sqrt(area)),
-            })
-
-        return joints, edges
-
     @staticmethod
     def _hazard(stable_small, box, roi_y, scale):
         sh, sw = stable_small.shape
@@ -803,6 +626,32 @@ class TactilePipeline:
             and cv2.countNonZero(foot) / foot.size > 0.10
         )
 
+    def _ground_dist(self, box, w, h, roi_y):
+        """bbox 하단 중앙을 지면에 투영한 카메라-물체 거리[m]. 실패 시 None."""
+        scale = self.cfg["FILTER_DOWNSCALE"]
+        cx = (box[0] + box[2]) / 2.0
+        g = self._ground_xz(
+            [cx * scale], [(box[3] - roi_y) * scale], w, h, roi_y
+        )
+        if g is None:
+            return None
+        X, Z = g
+        return float(np.hypot(X[0], Z[0]))
+
+    def _is_close(self, near, ground_m):
+        """True/False, 판단 근거가 없으면 None."""
+        c = self.cfg
+        if self.depth is None:
+            return None
+        signals = []
+        if near is not None:
+            signals.append(near >= c["DEPTH_NEAR_THRESH"])
+        if ground_m is not None:
+            signals.append(ground_m <= c["DEPTH_STOP_DIST_M"])
+        if not signals:
+            return None
+        return any(signals)
+
     def process(self, frame):
         c = self.cfg
         h, w = frame.shape[:2]
@@ -817,10 +666,14 @@ class TactilePipeline:
         sw = max(1, int(w * scale))
         sh = max(1, int(ch * scale))
 
+        # 점자블록 인식 가로 범위 (화면 중앙 TACTILE_CENTER_FRAC)
+        center_frac = float(np.clip(c["TACTILE_CENTER_FRAC"], 0.05, 1.0))
+        band_lo = int(round(sw * (1.0 - center_frac) / 2.0))
+        band_hi = sw - band_lo
+
         # 항상 초기화해 점자블록 미검출 시에도 안전하게 반환한다.
         reason = "PERCEPTION_UNCERTAIN:NO_TACTILE"
         chain_nodes = []
-        bev_nodes = []
 
         t0 = time.perf_counter()
 
@@ -841,7 +694,7 @@ class TactilePipeline:
             o_res = self.obstacle.predict(
                 obs_crop,
                 imgsz=list(c["OBSTACLE_IMGSZ"]),
-                conf=c["OBSTACLE_CONF"],
+                conf=self.obs_conf_min,
                 classes=c["OBSTACLE_CLASSES"],
                 verbose=False,
                 device=self.device,
@@ -849,18 +702,72 @@ class TactilePipeline:
             )[0]
 
             self.last_obstacles = []
+            cands = []   # (box, name, conf)
 
             if o_res.boxes is not None and len(o_res.boxes):
                 boxes = o_res.boxes.xyxy.cpu().numpy()
                 classes = o_res.boxes.cls.cpu().numpy().astype(int)
                 confs = o_res.boxes.conf.cpu().numpy()
 
-                for box, cls_id, conf in zip(boxes, classes, confs):
-                    self.last_obstacles.append((
-                        box,
-                        self.obstacle.names.get(int(cls_id), "obstacle"),
-                        float(conf),
-                    ))
+                # 18+2 정예 클래스 목록 전수 등록 (youngkwang 16종 + 신규 18종 완벽 호환)
+                target_18_classes = {
+                    "tactile_line", "tactile_dot", "stairs", "curb", "crosswalk",
+                    "caution_zone", "barricade",
+                    "bollard", "pole", "tree_trunk", "bicycle", "movable_signage",
+                    "vehicle", "person", "traffic_light", "facility", "overhang",
+                    "elevator", "elevator_sign", "toilet_sign"
+                }
+
+                by_cls = c["OBSTACLE_CONF_BY_CLASS"]
+                ignore = set(c["NON_HAZARD_CLASSES"])
+
+                for box, cid, cf in zip(boxes, classes, confs):
+                    nm = self.obstacle.names.get(int(cid), "etc")
+
+                    # 점자블록 클래스 제외
+                    if nm in ignore:
+                        continue
+                    # 사람은 전용 모델이 담당한다.
+                    if nm == "person" and self.person is not None:
+                        continue
+                    # 클래스별 신뢰도 필터
+                    if cf < by_cls.get(nm, c["OBSTACLE_CONF"]):
+                        continue
+
+                    # 16종에 속하면 원래 이름 유지, 그 외에는 "etc"로 통합
+                    final_name = nm if nm in target_18_classes else "etc"
+                    cands.append((box, final_name, float(cf)))
+
+            # 사람 전용 모델 (원본 COCO, class 0 = person)
+            if self.person is not None:
+                p_res = self.person.predict(
+                    obs_crop,
+                    imgsz=list(c["PERSON_IMGSZ"]),
+                    conf=c["PERSON_CONF"],
+                    classes=[0],
+                    verbose=False,
+                    device=self.device,
+                    **self.prec_p,
+                )[0]
+
+                if p_res.boxes is not None and len(p_res.boxes):
+                    p_boxes = p_res.boxes.xyxy.cpu().numpy()
+                    p_confs = p_res.boxes.conf.cpu().numpy()
+                    for box, cf in zip(p_boxes, p_confs):
+                        cands.append((box, "person", float(cf)))
+
+            if cands:
+                # 장애물이 있을 때만 깊이 추론 (지연 최소화)
+                depth_map = None
+                if self.depth is not None:
+                    try:
+                        depth_map = self.depth.predict(frame)
+                    except Exception as exc:
+                        print(f"[DEPTH] 추론 실패: {exc}")
+
+                for box, name, conf in cands:
+                    near = DepthEstimator.box_depth(depth_map, box)
+                    self.last_obstacles.append((box, name, conf, near))
 
         self.detect_count += 1
         t2 = time.perf_counter()
@@ -868,6 +775,24 @@ class TactilePipeline:
         inst = self._instances_small(
             t_res, (ch, w), (sh, sw), c["MASK_SMALL_THRESH"]
         )
+
+        # [도메인 지식 규칙] 계단(stairs) 영역 내부의 가짜 점자블록 마스크 100% 강제 제거
+        # (현실 세계에서 계단 디딤판 위에는 선형 점자블록이 절대 설치되지 않음)
+        if inst is not None and cands:
+            for sbox, sname, _ in cands:
+                if sname == "stairs":
+                    sx1 = max(0, int(sbox[0] * scale))
+                    sx2 = min(sw, int(np.ceil(sbox[2] * scale)))
+                    sy1 = max(0, int((sbox[1] - roi_y) * scale))
+                    sy2 = min(sh, int(np.ceil((sbox[3] - roi_y) * scale)))
+                    if sx2 > sx1 and sy2 > sy1:
+                        inst[:, sy1:sy2, sx1:sx2] = False
+
+        # 중앙 영역 밖의 점자블록 마스크는 버린다.
+        if inst is not None and center_frac < 1.0:
+            col_ok = np.zeros(sw, bool)
+            col_ok[band_lo:band_hi] = True
+            inst = inst & col_ok[None, None, :]
 
         if inst is not None:
             small_bgr = cv2.resize(
@@ -887,11 +812,6 @@ class TactilePipeline:
         )
         self.prev_small = stable
 
-        # 점자블록을 정사각형 칸으로 나누고 중심 스켈레톤 생성
-        joints, bones = [], []
-        if c["DRAW_JOINTS"] and cv2.countNonZero(stable) > 0:
-            joints, bones = self._split_blocks(stable, w, h, roi_y)
-
         rejected = []
         for mask, why in list(rejected_color) + rejected_spatial:
             rows = np.flatnonzero(mask.any(1))
@@ -910,9 +830,7 @@ class TactilePipeline:
             })
 
         irregular = []
-        straight_regions = []
         has_tactile = cv2.countNonZero(stable) > 0
-        region_bbox = None
 
         ambig_ratio = amb_px / float(max(cv2.countNonZero(stable), 1))
         ambiguous = bool(
@@ -924,7 +842,7 @@ class TactilePipeline:
             bev_nodes = self.geo_analyzer.extract_bev_nodes(
                 stable, w, ch
             )
-            is_irr, reason, chain_nodes = (
+            _, reason, chain_nodes = (
                 self.geo_analyzer.analyze_node_chain(bev_nodes)
             )
 
@@ -933,8 +851,7 @@ class TactilePipeline:
             )
 
             if contours:
-                all_pts = np.vstack(contours)
-                x, y, bw, bh = cv2.boundingRect(all_pts)
+                x, y, bw, bh = cv2.boundingRect(np.vstack(contours))
                 region_bbox = (
                     int(x / scale),
                     int(y / scale) + roi_y,
@@ -944,27 +861,17 @@ class TactilePipeline:
             else:
                 region_bbox = (0, roi_y, w, h)
 
-            if reason.startswith("STRAIGHT"):
-                straight_regions.append({
-                    "reason": reason,
-                    "bbox": region_bbox,
-                })
-            elif reason.startswith("PATH_END"):
+            if not reason.startswith("STRAIGHT"):
+                if reason.startswith("PATH_END"):
+                    cat = "PATH_END"
+                elif reason.startswith("PERCEPTION_UNCERTAIN"):
+                    cat = "PERCEPTION_UNCERTAIN"
+                else:
+                    cat = "NON_STRAIGHT"
+
                 irregular.append({
                     "reason": reason,
-                    "cat": "PATH_END",
-                    "bbox": region_bbox,
-                })
-            elif reason.startswith("PERCEPTION_UNCERTAIN"):
-                irregular.append({
-                    "reason": reason,
-                    "cat": "PERCEPTION_UNCERTAIN",
-                    "bbox": region_bbox,
-                })
-            else:
-                irregular.append({
-                    "reason": reason,
-                    "cat": "NON_STRAIGHT",
+                    "cat": cat,
                     "bbox": region_bbox,
                 })
 
@@ -986,111 +893,189 @@ class TactilePipeline:
             if item["cat"] in confirmed
         ]
 
+        # 장애물 판정: 근접 거리 + 블록 점유 + 깊이/지면 거리 복합
+        # 위험 등급: STOP / CAUTION / FAR(표시만)
+        hazards, obstacles = [], []
+        lo_c, hi_c = c["DEPTH_CORRIDOR"]
+        p_lo, p_hi = c["PERSON_CORRIDOR"]
+        stop_d = float(c.get("OBSTACLE_STOP_DIST_M") or 0.0)
+        clip_m = float(c.get("OBSTACLE_CLIP_MARGIN_M", 0.0))
+        caution_d = float(c.get("OBSTACLE_CAUTION_DIST_M") or 0.0)
+        person_caution_d = float(
+            c.get("PERSON_CAUTION_DIST_M") or caution_d
+        )
+
+                # 장애물 판정: STOP 우선, 2m 이내에서만 CAUTION
         hazards, obstacles = [], []
 
-        for box, name, conf in self.last_obstacles:
+        lo_c, hi_c = c["DEPTH_CORRIDOR"]
+        p_lo, p_hi = c["PERSON_CORRIDOR"]
+
+        stop_d = float(c.get("OBSTACLE_STOP_DIST_M") or 0.0)
+        clip_m = float(c.get("OBSTACLE_CLIP_MARGIN_M", 0.0))
+
+        caution_d = 2.0
+        person_caution_d = 2.0
+
+        for box, name, conf, near in self.last_obstacles:
             on_block = self._hazard(stable, box, roi_y, scale)
+
+            # 지면 투영 거리
+            ground_m = self._ground_dist(box, w, h, roi_y)
+            close = self._is_close(near, ground_m)
+            cx = (box[0] + box[2]) / 2.0
+
+            # 1. 기존 긴급 STOP 조건 유지
+            clipped = box[3] >= obs_bottom - 2
+            limit = stop_d + (clip_m if clipped else 0.0)
+
+            near_stop = bool(
+                stop_d > 0
+                and ground_m is not None
+                and ground_m <= limit
+            )
+
+            # 2. 정면 복도의 깊이 기반 긴급 STOP 조건 유지
+            critical = (
+                near is not None
+                and near >= c["DEPTH_CRITICAL_THRESH"]
+                and lo_c * w <= cx <= hi_c * w
+            )
+
+            # 3. 사람의 기존 복도 내 위험 판정 유지
+            is_person = name == "person"
+            c_lim = person_caution_d if is_person else caution_d
+
+            person_in_lane = bool(
+                is_person
+                and p_lo * w <= cx <= p_hi * w
+                and ground_m is not None
+                and ground_m <= c_lim
+            )
+
+            # 4. 기존 STOP 판정 유지
+            dangerous = (
+                near_stop
+                or (on_block and close is not False)
+                or critical
+                or person_in_lane
+            )
+
+            # 5. 등급 결정
+            # STOP 조건이 CAUTION보다 우선한다.
+            if near_stop or critical:
+                level = "STOP"
+
+            elif on_block and close is not False:
+                # 점자블록 위 위험물: 기존 안전 우선 정책
+                level = "STOP" if ground_m is None else (
+                    "CAUTION" if ground_m <= caution_d else "FAR"
+                )
+
+            elif person_in_lane:
+                level = (
+                    "CAUTION"
+                    if ground_m is not None and ground_m <= 2.0
+                    else "FAR"
+                )
+
+            elif ground_m is not None and ground_m <= 2.0:
+                # 점자블록 밖의 장애물도 2m 이내면 CAUTION 표시
+                level = "CAUTION"
+
+            else:
+                # 2m 초과 또는 거리 판정 불가
+                level = None
+
             item = {
                 "name": name,
                 "conf": round(conf, 2),
                 "on_block": on_block,
+                "hazard": dangerous or level == "CAUTION",
+                "level": level,
+                "near_stop": near_stop,
+                "depth": (
+                    None if near is None else round(near, 2)
+                ),
+                "dist_m": (
+                    None if ground_m is None else round(ground_m, 2)
+                ),
                 "bbox": (
                     int(box[0]), int(box[1]),
                     int(box[2]), int(box[3]),
                 ),
             }
 
-            if on_block:
+            if item["hazard"]:
                 hazards.append(item)
-            if on_block or c["OBSTACLE_REPORT_ALL"]:
+
+            if on_block or item["hazard"] or c["OBSTACLE_REPORT_ALL"]:
                 obstacles.append(item)
+
+        stop_hazards = [
+            hz for hz in hazards
+            if hz["level"] == "STOP"
+        ]
+
+        caution_hazards = [
+            hz for hz in hazards
+            if hz["level"] == "CAUTION"
+        ]
 
         events = []
 
-        def add_event(
-            event_reason, event_type, source,
-            confidence=None, bbox=None, requires_stop=True,
-        ):
+        def add_event(event_reason, requires_stop=True, caution=False):
             events.append({
-                "event_id": (
-                    f"{self.detect_count:08d}-{len(events):02d}"
-                ),
-                "type": event_type,
                 "reason": event_reason,
-                "source": source,
-                "confidence": confidence,
-                "bbox": bbox,
                 "requires_stop": requires_stop,
+                "caution": caution,
             })
 
         # STOP 판정은 지형 확인용 IRR_CONFIRM_MIN에 종속시키지 않는다.
         # 안전 우선: 미검출/불확실/비직선이면 즉시 STOP 이벤트를 만든다.
         if not has_tactile:
-            add_event(
-                "PERCEPTION_UNCERTAIN", "NO_TACTILE",
-                "tactile_segmentation",
-            )
+            add_event("PERCEPTION_UNCERTAIN")
         elif reason.startswith("STRAIGHT") and ambiguous:
-            add_event(
-                "PERCEPTION_UNCERTAIN", "AMBIGUOUS_TACTILE",
-                "tactile_segmentation", bbox=region_bbox,
-            )
+            add_event("PERCEPTION_UNCERTAIN")
         elif reason.startswith("STRAIGHT"):
-            add_event(
-                "STRAIGHT_AHEAD", "STRAIGHT_PATH",
-                "tactile_geometry",
-                bbox=region_bbox,
-                requires_stop=False,
-            )
+            add_event("STRAIGHT_AHEAD", requires_stop=False)
         elif reason.startswith("PATH_END"):
-            add_event(
-                "PATH_END", "PATH_END_REACH",
-                "tactile_geometry", bbox=region_bbox,
-            )
+            add_event("PATH_END")
         elif reason.startswith("PERCEPTION_UNCERTAIN"):
-            add_event(
-                "PERCEPTION_UNCERTAIN", "TACTILE_UNCERTAIN",
-                "tactile_geometry", bbox=region_bbox,
-            )
+            add_event("PERCEPTION_UNCERTAIN")
         else:
-            add_event(
-                "NON_STRAIGHT", "NON_STRAIGHT_PATH",
-                "tactile_geometry", bbox=region_bbox,
-            )
+            add_event("NON_STRAIGHT")
 
         # 기하 분석기가 제공하는 구체적인 후보 사유도 기록한다.
         for item in raw_irregular:
             text_reason = item["reason"]
 
             if text_reason.startswith("TURN_CANDIDATE"):
-                event_reason, event_type = (
-                    "TURN_DECISION", "TURN_CANDIDATE"
-                )
+                add_event("TURN_DECISION")
             elif text_reason.startswith("BULGE_CANDIDATE"):
-                event_reason, event_type = (
-                    "BULGE_UNCERTAIN", "BULGE_CANDIDATE"
-                )
+                add_event("BULGE_UNCERTAIN")
             elif text_reason.startswith("DOT_BLOCK_CANDIDATE"):
-                event_reason, event_type = "PATH_END", "DOT_BLOCK"
-            else:
-                continue
+                add_event("PATH_END")
 
-            add_event(
-                event_reason, event_type, "tactile_geometry",
-                bbox=item["bbox"],
-            )
+        for hz in hazards:
+            if hz["level"] == "STOP":
+                add_event(
+                    "OBSTACLE_NEAR" if hz["near_stop"]
+                    else "OBSTACLE_HAZARD"
+                )
+            elif hz["level"] == "CAUTION":
+                add_event(
+                    "OBSTACLE_CAUTION",
+                    requires_stop=False, caution=True,
+                )
 
-        for hazard in hazards:
-            add_event(
-                "OBSTACLE_HAZARD", "OBSTACLE", "yolo_coco",
-                confidence=hazard["conf"], bbox=hazard["bbox"],
-            )
-
+        # CAUTION 물체가 남아 있어도 STOP 해제는 가능해야 하므로
+        # clear_path에는 STOP 등급 위험물만 반영한다.
         clear_path = bool(
             has_tactile
             and reason.startswith("STRAIGHT")
             and not ambiguous
-            and not hazards
+            and not stop_hazards
             and not raw_irregular
         )
 
@@ -1109,14 +1094,16 @@ class TactilePipeline:
             x1, y1, x2, y2 = ob["bbox"]
             cx = (x1 + x2) / 2.0
 
-            if ob["on_block"] or (
+            if ob["hazard"] or ob["on_block"] or (
                 0.20 * w <= cx <= 0.80 * w
                 and y2 >= 0.35 * h
             ):
                 contextual.append(ob)
 
         contextual.sort(
-            key=lambda ob: (not ob["on_block"], -ob["bbox"][3])
+            key=lambda ob: (
+                not ob["hazard"], not ob["on_block"], -ob["bbox"][3]
+            )
         )
 
         for ob in contextual:
@@ -1124,17 +1111,30 @@ class TactilePipeline:
                 object_names.append(ob["name"])
 
         ko_names = {
-            "person": "사람",
+            "tactile_line": "선형 점자",
+            "tactile_dot": "점형 점자",
+            "stairs": "계단",
+            "curb": "도로 연석",
+            "caution_zone": "주의 구역",
+            "bollard": "볼라드",
+            "barricade": "바리케이드",
+            "pole": "기둥",
+            "tree_trunk": "가로수",
             "bicycle": "자전거",
-            "car": "자동차",
-            "motorcycle": "오토바이",
-            "traffic light": "신호등",
-            "stop sign": "정지 표지판",
-            "bench": "벤치",
+            "movable_signage": "이동식 간판",
+            "vehicle": "차량",
+            "person": "사람",
+            "traffic_light": "신호등",
+            "facility": "시설물",
+            "overhang": "상부 돌출물",
+            "etc": "기타 장애물",
         }
-        nearby = [ko_names.get(n, n) for n in object_names[:3]]
+        nearby = [ko_names.get(n, "기타 장애물") for n in object_names[:3]]
 
         reason_text = {
+            "OBSTACLE_NEAR":
+                f"전방 {stop_d:g}미터 이내에 장애물이 있습니다. "
+                "정지하세요.",
             "PERCEPTION_UNCERTAIN":
                 "점자블록 경로가 확인되지 않습니다. 정지하세요.",
             "OBSTACLE_HAZARD":
@@ -1145,15 +1145,9 @@ class TactilePipeline:
                 "점자블록 형상이 불확실합니다. 정지하세요.",
             "PATH_END":
                 "정지선 또는 경로 종료 지점입니다. 정지하세요.",
-            "TRAFFIC_CONTROL_UNKNOWN":
-                "통행 가능 여부를 확인할 수 없습니다. 정지하세요.",
-            "SERVICE_INTERACTION":
-                "서비스 기기 이용 여부를 확인하세요.",
             "NON_STRAIGHT":
                 "직진 경로가 확인되지 않습니다. 정지하세요.",
         }
-
-        announcement = ""
 
         if decision["action"] == "STOP":
             announcement = reason_text.get(
@@ -1177,6 +1171,30 @@ class TactilePipeline:
                 print(f"[안내] {announcement}")
                 self.speaker.say(announcement)
                 self.last_announcement_key = key
+
+        elif decision["action"] == "CAUTION":
+            cautions = sorted(
+                caution_hazards,
+                key=lambda hz: (
+                    hz["dist_m"] if hz["dist_m"] is not None else 99
+                ),
+            )[:2]
+
+            parts = []
+            for hz in cautions:
+                nm = ko_names.get(hz["name"], "기타 장애물")
+                if hz["dist_m"] is not None:
+                    parts.append(f"전방 {hz['dist_m']:.1f}미터에 {nm}")
+                else:
+                    parts.append(f"전방에 {nm}")
+            announcement = ", ".join(parts) + "이(가) 있습니다. 주의하세요."
+
+            key = ("CAUTION", tuple(hz["name"] for hz in cautions))
+            if key != self.last_announcement_key:
+                print(f"[안내] {announcement}")
+                self.speaker.say(announcement)
+                self.last_announcement_key = key
+
         else:
             self.last_announcement_key = None
 
@@ -1193,7 +1211,7 @@ class TactilePipeline:
                 n = tm["n"]
                 print(
                     f"[PROFILE] tactile {tm['tactile']/n*1000:.1f}ms | "
-                    f"obstacle {tm['obstacle']/n*1000:.1f}ms | "
+                    f"obstacle(+person+depth) {tm['obstacle']/n*1000:.1f}ms | "
                     f"post {tm['post']/n*1000:.1f}ms"
                 )
 
@@ -1202,20 +1220,12 @@ class TactilePipeline:
         return {
             "has_tactile": has_tactile,
             "irregular": irregular,
-            "hazards": hazards,
             "obstacles": obstacles,
             "rejected": rejected,
             "events": events,
             "decision": decision,
-            "announcement": announcement,
-            "stable_small": stable,
-            "roi_y": roi_y,
-            "obs_bottom": obs_bottom,
             "geometry_reason": reason,
             "ambig_ratio": ambig_ratio,
-            "joints": joints,
-            "bones": bones,
-            "draw_cells": c["DRAW_BLOCK_CELLS"],
             "path_end": path_end,
             "chain_nodes": [
                 (n["pt_img"][0], n["pt_img"][1] + roi_y)
@@ -1225,49 +1235,6 @@ class TactilePipeline:
 
 
 DISP_H = 540
-
-
-def draw_joints(vis, res, scale):
-    """정사각형 칸, 중심점(관절), 칸 사이 연결선(스켈레톤)을 그린다."""
-    joints = res.get("joints", [])
-
-    if joints:
-        pts = [
-            (int(j["pt"][0] * scale), int(j["pt"][1] * scale))
-            for j in joints
-        ]
-
-        # 분할된 정사각형 칸
-        if res.get("draw_cells", True):
-            for j in joints:
-                quad = (j["corners"] * scale).astype(np.int32)
-                cv2.polylines(
-                    vis, [quad.reshape(-1, 1, 2)], True,
-                    (255, 200, 0), 1, cv2.LINE_AA,
-                )
-
-        # 스켈레톤(칸 중심 연결선)
-        for a, b in res.get("bones", []):
-            cv2.line(vis, pts[a], pts[b], (0, 0, 0), 4, cv2.LINE_AA)
-            cv2.line(
-                vis, pts[a], pts[b], (255, 255, 255), 2, cv2.LINE_AA
-            )
-
-        # 가장 가까운(화면 아래) 관절은 루트로 강조
-        root = max(range(len(pts)), key=lambda i: pts[i][1])
-
-        for i, (p, j) in enumerate(zip(pts, joints)):
-            r = max(4, int(j["size"] * scale * 0.12))
-            color = (255, 0, 255) if i == root else (0, 255, 0)
-            cv2.circle(vis, p, r + 2, (0, 0, 0), -1, cv2.LINE_AA)
-            cv2.circle(vis, p, r, color, -1, cv2.LINE_AA)
-
-    # (선택) 직진 판정에 쓰이는 BEV 체인 노드
-    for cx, cy in res.get("chain_nodes", []):
-        cv2.drawMarker(
-            vis, (int(cx * scale), int(cy * scale)),
-            (0, 165, 255), cv2.MARKER_DIAMOND, 10, 2,
-        )
 
 
 def draw_debug(frame, res):
@@ -1281,9 +1248,14 @@ def draw_debug(frame, res):
     def sc(box):
         return tuple(int(v * scale) for v in box)
 
-    draw_joints(vis, res, scale)
+    # 직진 판정에 쓰이는 BEV 체인 노드
+    for cx, cy in res["chain_nodes"]:
+        cv2.drawMarker(
+            vis, (int(cx * scale), int(cy * scale)),
+            (0, 165, 255), cv2.MARKER_DIAMOND, 10, 2,
+        )
 
-    if res.get("path_end"):
+    if res["path_end"]:
         ex, ey = int(res["path_end"][0] * scale), int(res["path_end"][1] * scale)
         cv2.drawMarker(
             vis, (ex, ey), (0, 0, 255), cv2.MARKER_TILTED_CROSS, 28, 3
@@ -1299,33 +1271,13 @@ def draw_debug(frame, res):
             cv2.FONT_HERSHEY_SIMPLEX, 0.48, (140, 140, 140), 1,
         )
 
-    geometry_reason = res.get("geometry_reason", "")
-
-    # 주황색 geometry_reason을 기준으로 GO / STOP 결정
-    geometry_reason = res.get("geometry_reason", "")
-
-    go_signal = geometry_reason.startswith("STRAIGHT")
-
-    signal_text = "GO" if go_signal else "STOP"
-    signal_color = (0, 255, 0) if go_signal else (0, 0, 255)
-
     cv2.putText(
-        vis,
-        signal_text,
-        (15, 35),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.9,
-        signal_color,
-        2,
-    )
-
-    cv2.putText(
-        vis, res.get("geometry_reason", "")[:75],
+        vis, res["geometry_reason"][:75],
         (15, 48), cv2.FONT_HERSHEY_SIMPLEX,
         0.38, (0, 180, 255), 1,
     )
     cv2.putText(
-        vis, f"ambig {res.get('ambig_ratio', 0.0):.2f}",
+        vis, f"ambig {res['ambig_ratio']:.2f}",
         (15, 62), cv2.FONT_HERSHEY_SIMPLEX,
         0.38, (0, 180, 255), 1,
     )
@@ -1348,12 +1300,24 @@ def draw_debug(frame, res):
 
     for ob in res["obstacles"]:
         x1, y1, x2, y2 = sc(ob["bbox"])
-        if ob["on_block"]:
+
+        extra = ""
+        if ob["depth"] is not None:
+            extra += f" d{ob['depth']:.2f}"
+        if ob["dist_m"] is not None:
+            extra += f" {ob['dist_m']:.1f}m"
+
+        lvl = ob["level"]
+        if lvl == "STOP":
             color = (0, 0, 255)
-            label = f"HAZARD: {ob['name']} {ob['conf']}"
+            tag = "NEAR" if ob["near_stop"] else "HAZARD"
+            label = f"{tag}: {ob['name']} {ob['conf']}{extra}"
+        elif lvl == "CAUTION":
+            color = (0, 215, 255)
+            label = f"CAUTION: {ob['name']} {ob['conf']}{extra}"
         else:
             color = (0, 140, 255)
-            label = f"obstacle: {ob['name']} {ob['conf']}"
+            label = f"obstacle: {ob['name']} {ob['conf']}{extra}"
 
         cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
         cv2.putText(
@@ -1365,28 +1329,12 @@ def draw_debug(frame, res):
 
 
 def summarize(res):
-    decision = res.get("decision")
-
-    if decision:
-        extras = [
-            e.get("reason", e.get("type", "EVENT"))
-            for e in res.get("events", [])
-        ]
-        msg = f"{decision['action']}:{decision['reason']}"
-        if extras:
-            msg += " | events=" + ",".join(extras)
-        return msg
-
-    parts = []
-    if not res["has_tactile"]:
-        parts.append("NO_TACTILE")
-    parts.extend(i["reason"] for i in res["irregular"])
-    parts.extend(
-        "HAZARD:" + o["name"] if o["on_block"]
-        else "OBSTACLE:" + o["name"]
-        for o in res["obstacles"]
-    )
-    return ", ".join(parts) if parts else "STRAIGHT_OK"
+    decision = res["decision"]
+    extras = [e["reason"] for e in res["events"]]
+    msg = f"{decision['action']}:{decision['reason']}"
+    if extras:
+        msg += " | events=" + ",".join(extras)
+    return msg
 
 
 class LatestFrameReader:
@@ -1462,10 +1410,10 @@ def run_camera(cfg, debug):
     frame0, _, _ = reader.latest()
     print(
         f"[알림] 카메라 {frame0.shape[1]}x{frame0.shape[0]} | "
-        f"{cfg['DETECT_PER_SEC']}Hz 탐지 (q 종료, c 재개 요청)"
+        f"{cfg['DETECT_PER_SEC']}Hz 탐지 (q 종료)"
     )
 
-    state = {"res": None, "status": "Loading models...", "pipe": None}
+    state = {"res": None, "status": "Loading models..."}
     stop = threading.Event()
 
     def worker():
@@ -1477,7 +1425,6 @@ def run_camera(cfg, debug):
         try:
             load_start = time.perf_counter()
             pipe = TactilePipeline(cfg)
-            state["pipe"] = pipe
             state["status"] = "Initializing..."
 
             print(
@@ -1560,13 +1507,9 @@ def run_camera(cfg, debug):
                 )
 
             cv2.imshow(win, vis)
-            key = cv2.waitKey(1) & 0xFF
 
-            if key == ord("q"):
+            if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
-            elif key == ord("c") and state["pipe"] is not None:
-                state["pipe"].safety.request_manual_resume()
-                print("[안내] 재개 요청을 받았습니다.")
 
     finally:
         stop.set()
@@ -1578,9 +1521,8 @@ def run_camera(cfg, debug):
 def run(cfg):
     debug = cfg["DEBUG_SHOW"]
     source = cfg["SOURCE"]
-    is_cam = isinstance(source, int)
 
-    if is_cam:
+    if isinstance(source, int):
         return run_camera(cfg, debug)
 
     win = "tactile-edge"
@@ -1611,16 +1553,14 @@ def run(cfg):
 
     detect_hz = max(0.1, cfg["DETECT_PER_SEC"])
     step = fps / detect_hz
-    interval = 1.0 / detect_hz
     frame_dt = 1.0 / fps
 
     print(
         f"[알림] FPS {fps:.1f} | "
-        f"파일 평균 {step:.1f}프레임마다 탐지"
+        f"파일 평균 {step:.1f}프레임마다 탐지 (q 종료)"
     )
 
     idx = -1
-    last_t = 0.0
     last_msg = None
     next_idx = 0.0
     last_res = None
@@ -1651,7 +1591,6 @@ def run(cfg):
                 break
 
             if due:
-                last_t = now
                 last_res = pipe.process(frame)
 
                 if first_proc:
@@ -1675,13 +1614,9 @@ def run(cfg):
                     - (time.perf_counter() - start)
                 )
                 wait = max(1, int(ahead * 1000))
-                key = cv2.waitKey(wait) & 0xFF
 
-                if key == ord("q"):
+                if cv2.waitKey(wait) & 0xFF == ord("q"):
                     break
-                elif key == ord("c"):
-                    pipe.safety.request_manual_resume()
-                    print("[안내] 재개 요청을 받았습니다.")
 
     finally:
         cap.release()

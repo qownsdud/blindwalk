@@ -5,7 +5,7 @@ import numpy as np
 
 
 class TactileBEVChainAnalyzer:
-    """BEV 노드 체인을 구성하고 PCA 편차로 직진 여부를 판정한다."""
+    """BEV 노드 체인을 구성하고 PCA 편차 + 폭 검사로 직진 여부를 판정한다."""
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -14,6 +14,7 @@ class TactileBEVChainAnalyzer:
         self.cam_height = cfg.get("CAM_HEIGHT_M", 1.2)
         self.pitch_rad = np.radians(cfg.get("CAM_PITCH_DEG", 35.0))
         self.fov_h_rad = np.radians(cfg.get("CAM_FOV_H_DEG", 65.0))
+        self.roi_top = cfg.get("TACTILE_ROI_TOP", 0.5)
 
         self.max_link_dist = cfg.get("MAX_LINK_DIST_M", 0.50)
         self.max_lateral_step = cfg.get("MAX_LATERAL_STEP", 0.25)
@@ -43,6 +44,16 @@ class TactileBEVChainAnalyzer:
         # 체인 끝(가장 먼 노드)이 ROI 하단에서 위로 이 비율 이상 뻗어야 한다.
         # 0.55면 ROI 높이의 55% 이상 앞으로 이어져야 직진 경로로 인정.
         self.min_reach_ratio = cfg.get("MIN_PATH_REACH_RATIO", 0.55)
+
+        # 폭 검사: 노드 위치는 슬라이스 윤곽의 무게중심이라, 분기/교차/넓은
+        # 구간처럼 좌우 대칭으로 퍼지면 중심선이 그대로여서 직선으로 보인다.
+        # 이를 막기 위해 노드마다 지면상 실제 폭[m]을 재서 검사한다.
+        # (a) 절대 폭: 블록 한 줄(약 0.30m)보다 훨씬 넓으면 직진 경로가 아님
+        self.max_path_width = cfg.get("STRAIGHT_MAX_WIDTH_M", 0.50)
+        # (b) 상대 폭: 체인 기준 폭(하위 25%)보다 이 배수 이상 넓어지는 노드가 있고
+        self.width_ratio = cfg.get("STRAIGHT_WIDTH_RATIO", 1.5)
+        #     그 차이가 이 값[m] 이상이면 분기 시작으로 본다.
+        self.width_min_excess = cfg.get("STRAIGHT_WIDTH_MIN_EXCESS_M", 0.15)
 
     def _project_to_bev(
         self, px, py, frame_w, frame_h, roi_top=0.5
@@ -87,6 +98,33 @@ class TactileBEVChainAnalyzer:
         y_m = ray_world[2] * t
 
         return float(x_m), float(y_m)
+
+    def _ground_width_m(self, px_l, px_r, py, crop_w, crop_h):
+        """
+        ROI 좌표의 같은 행(py) 위 두 점 사이의 지면상 가로 폭[m].
+
+        노드 위치용 _project_to_bev는 기존 임계값에 맞춘 근사 좌표라
+        미터 값이 실제와 다르므로, 폭은 핀홀 모델(실제 미터)로 따로 계산한다.
+        verify_video_edge.py의 _ground_xz와 같은 모델이다.
+        """
+        if crop_w <= 0 or crop_h <= 0:
+            return None
+
+        full_h = crop_h / max(1e-6, 1.0 - self.roi_top)
+        py_full = py + full_h * self.roi_top
+
+        v = (py_full - full_h / 2.0) / (crop_w / 2.0)
+        f = 1.0 / np.tan(self.fov_h_rad / 2.0)
+
+        cp = np.cos(self.pitch_rad)
+        sp = np.sin(self.pitch_rad)
+        y_w = cp * v + sp * f
+
+        if y_w <= 1e-4:
+            return None
+
+        t = self.cam_height / y_w
+        return float(abs(px_r - px_l) / (crop_w / 2.0) * t)
 
     def extract_bev_nodes(
         self, mask_small, crop_w, crop_h, n_slices=None
@@ -148,7 +186,7 @@ class TactileBEVChainAnalyzer:
                 px = cx_small / self.scale
                 py = cy_small / self.scale
 
-                _, _, bw, _ = cv2.boundingRect(cnt)
+                bx, _, bw, _ = cv2.boundingRect(cnt)
 
                 bev = self._project_to_bev(
                     px,
@@ -161,12 +199,22 @@ class TactileBEVChainAnalyzer:
                 if bev is None:
                     continue
 
+                # 이 슬라이스에서 블록이 가로로 차지하는 실제 폭[m]
+                width_m = self._ground_width_m(
+                    bx / self.scale,
+                    (bx + bw) / self.scale,
+                    py,
+                    crop_w,
+                    crop_h,
+                )
+
                 slice_nodes.append({
                     "pt_bev": np.asarray(
                         bev, dtype=np.float64
                     ),
                     "pt_img": (float(px), float(py)),
                     "width_px": float(bw / self.scale),
+                    "width_m": width_m,
                     "slice_idx": int(i),
                     "area": area,
                     "y_ratio": float(py / crop_h),
@@ -230,6 +278,29 @@ class TactileBEVChainAnalyzer:
 
         return rms, max_dev, span, heading
 
+    def _width_check(self, selected):
+        """
+        체인 노드들의 폭을 검사한다.
+        반환: (max_width, base_width, spread). 폭을 못 구하면 (None, None, False).
+        """
+        widths = [
+            nd.get("width_m") for nd in selected
+            if nd.get("width_m") is not None
+        ]
+        if not widths:
+            return None, None, False
+
+        max_w = float(max(widths))
+        base_w = float(np.percentile(widths, 25))
+
+        wide_abs = max_w > self.max_path_width
+        wide_rel = (
+            max_w > self.width_ratio * base_w
+            and (max_w - base_w) > self.width_min_excess
+        )
+
+        return max_w, base_w, bool(wide_abs or wide_rel)
+
     def _grow_chain(self, groups, slice_ids, seed_pos, seed):
         """seed 노드에서 시작해 위쪽 슬라이스로 체인을 확장한다."""
 
@@ -277,6 +348,7 @@ class TactileBEVChainAnalyzer:
         info = {
             "rms": None, "max_dev": None, "span": None,
             "heading": None, "gap": None, "straight": False,
+            "max_width": None, "base_width": None, "spread": False,
         }
         n = len(selected)
 
@@ -300,6 +372,11 @@ class TactileBEVChainAnalyzer:
                 rms=rms, max_dev=max_dev, span=span, heading=heading
             )
 
+            max_w, base_w, spread = self._width_check(selected)
+            info.update(
+                max_width=max_w, base_width=base_w, spread=spread
+            )
+
             info["straight"] = bool(
                 broken is None
                 and gap <= self.max_link_dist * 2.0
@@ -307,6 +384,7 @@ class TactileBEVChainAnalyzer:
                 and max_dev <= self.straight_max_dev_thresh
                 and span >= self.min_line_span
                 and heading <= self.max_heading_deg
+                and not spread
             )
 
         # 직진 성립 > 끊김 없음 > 체인 길이 > 작은 최대 편차
@@ -319,7 +397,7 @@ class TactileBEVChainAnalyzer:
         return score, info
 
     def analyze_node_chain(self, nodes):
-        """대표 노드 체인의 연결성과 직선 편차로 판정."""
+        """대표 노드 체인의 연결성, 직선 편차, 폭으로 판정."""
 
         if len(nodes) < self.min_straight_nodes:
             return (
@@ -393,7 +471,22 @@ class TactileBEVChainAnalyzer:
         span = info["span"]
         heading = info["heading"]
 
-        # 5. 최종 직진 판정
+        max_w = info["max_width"]
+        width_txt = (
+            f", W:{max_w:.2f}m" if max_w is not None else ""
+        )
+
+        # 5. 좌우로 퍼지는 구간(분기/교차/넓은 블록 영역).
+        #    중심선이 직선이어도 폭이 넓으면 직진 경로로 보지 않는다.
+        if info["spread"]:
+            return (
+                True,
+                f"NON_STRAIGHT (Branch W:{max_w:.2f}m, "
+                f"base:{info['base_width']:.2f}m)",
+                selected,
+            )
+
+        # 6. 최종 직진 판정
         if info["straight"]:
             # 직선이어도 앞쪽으로 충분히 이어지지 않으면 경로 종료로 본다.
             # (ROI 하단에 짧은 조각만 있는 경우를 직진으로 오판하지 않기 위함)
@@ -415,7 +508,7 @@ class TactileBEVChainAnalyzer:
                 f"(RMS:{rms:.3f}m, "
                 f"Max:{max_dev:.3f}m, "
                 f"Span:{span:.2f}m, "
-                f"Hdg:{heading:.0f}deg)",
+                f"Hdg:{heading:.0f}deg{width_txt})",
                 selected,
             )
 
@@ -439,6 +532,6 @@ class TactileBEVChainAnalyzer:
             f"(RMS:{rms:.3f}m, "
             f"Max:{max_dev:.3f}m, "
             f"Span:{span:.2f}m, "
-            f"Hdg:{heading:.0f}deg)",
+            f"Hdg:{heading:.0f}deg{width_txt})",
             selected,
         )

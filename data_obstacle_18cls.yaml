@@ -1,0 +1,28 @@
+# data_obstacle_18cls.yaml
+
+# 학습용 데이터셋 디렉터리 경로
+path: datasets/obstacle_tactile_18cls
+train: images/train
+val: images/val
+
+# 클래스 정의 (18 classes)
+nc: 18
+names:
+  0: tactile_line
+  1: tactile_dot
+  2: stairs
+  3: curb
+  4: crosswalk
+  5: bollard
+  6: pole
+  7: tree_trunk
+  8: bicycle
+  9: movable_signage
+  10: vehicle
+  11: person
+  12: traffic_light
+  13: facility
+  14: overhang
+  15: elevator
+  16: elevator_sign
+  17: toilet_sign
